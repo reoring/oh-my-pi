@@ -24,6 +24,7 @@ interface RecordedRequest {
 	modelId: string;
 	sessionId: string | undefined;
 	cacheKey: string | undefined;
+	affinity: string | undefined;
 	state: Map<string, ProviderSessionState> | undefined;
 	hadSiblingState: boolean | undefined;
 	wireKey: unknown;
@@ -85,7 +86,12 @@ describe("task sibling prompt-cache routing", () => {
 	 * stream request is recorded with its real wire `prompt_cache_key`. Requests inside `runTask`
 	 * yield; all others answer with text.
 	 */
-	async function createHarness(options: { keys: string[]; online?: [string, string]; agentModel?: string }) {
+	async function createHarness(options: {
+		keys: string[];
+		online?: [string, string];
+		agentModel?: string;
+		fanout?: boolean;
+	}) {
 		const directory = TempDir.createSync("omp-task-cache-");
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
 		const authStorage = await AuthStorage.create(directory.join("auth.db"));
@@ -107,6 +113,7 @@ describe("task sibling prompt-cache routing", () => {
 		if (online) await modelRegistry.refreshProvider(online[0], "online");
 		const settings = Settings.isolated({
 			"task.structured": true,
+			"task.promptCacheFanout": options.fanout ?? false,
 			"marketplace.autoUpdate": "off",
 			"compaction.enabled": false,
 		});
@@ -145,6 +152,7 @@ describe("task sibling prompt-cache routing", () => {
 						modelId: model.id,
 						sessionId: streamOptions?.sessionId,
 						cacheKey: streamOptions?.promptCacheKey,
+						affinity: streamOptions?.cacheAffinitySessionId,
 						state,
 						hadSiblingState: state?.has("test-response-state"),
 						wireKey: await wireKeyFor(model, context, streamOptions),
@@ -236,6 +244,25 @@ describe("task sibling prompt-cache routing", () => {
 		}
 		return { directory, requests, find, createSession, createParent, runTask, childFor, forkAndReopen };
 	}
+
+	it.each([true, false])("keeps Codex child conversations separate with fanout=%s", async fanout => {
+		const h = await createHarness({ keys: ["openai-codex"], fanout });
+		const model = h.find("openai-codex", "gpt-6.3-astra");
+		const parent = await h.createParent("parent-provider-lineage", model);
+		for (const sibling of ["SiblingA", "SiblingB"]) await h.runTask(parent, sibling);
+		expectIsolatedChildren(h.requests, "parent-provider-lineage");
+		const [a, b] = h.requests;
+		expect(a?.wireKey).toBe(a?.sessionId);
+		expect(b?.wireKey).toBe(b?.sessionId);
+		if (fanout) {
+			expect(a?.affinity).toBeTruthy();
+			expect(a?.affinity).not.toBe(a?.sessionId);
+			expect(a?.affinity).not.toBe(b?.sessionId);
+		} else {
+			expect(a?.affinity).toBeUndefined();
+		}
+		expect(b?.affinity).toBe(a?.affinity);
+	});
 
 	function registryRef(child: AgentSession) {
 		const ref = AgentRegistry.global()

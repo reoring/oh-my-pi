@@ -816,7 +816,7 @@ export const cfgTaskPromptCacheFanout = register({
 		group: "Subagents",
 		label: "Share Subagent Prompt Cache Head",
 		description:
-			"Subagents started together on OpenAI GPT-5.6+ let the first one write their shared system prompt to the prompt cache; the others wait for its first output, then read it",
+			"Subagents on OpenAI GPT-5.6+ or same-agent siblings on OpenAI Codex wait for the first matching request's initial output to reuse its prompt cache. This can delay parallel starts.",
 	},
 });
 

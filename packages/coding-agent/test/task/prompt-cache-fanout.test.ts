@@ -3,6 +3,7 @@ import type { AssistantMessage, CacheRetention, Context, Model } from "@oh-my-pi
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
+	codexFanoutRoute,
 	PromptCacheFanout,
 	type PromptCacheFanoutMember,
 	type PromptCacheHeadClaim,
@@ -47,21 +48,25 @@ function reply(model: Model = gpt) {
 }
 
 /** A member whose `claimed` settles with the kind of its first claim. */
-function join(fanout: PromptCacheFanout): {
+function join(
+	fanout: PromptCacheFanout,
+	agent?: string,
+	parent?: string,
+): {
 	member: PromptCacheFanoutMember;
 	claimed: Promise<PromptCacheHeadClaim["kind"]>;
 } {
-	const member = fanout.join();
+	const member = fanout.join(agent, parent);
 	const { promise: claimed, resolve } = Promise.withResolvers<PromptCacheHeadClaim["kind"]>();
 	return {
 		claimed,
 		member: {
+			...member,
 			claim: async key => {
 				const claim = await member.claim(key);
 				resolve(claim.kind);
 				return claim;
 			},
-			leave: member.leave,
 		},
 	};
 }
@@ -71,6 +76,39 @@ function request(model: Model = gpt, cacheRetention?: CacheRetention): PromptCac
 }
 
 describe("sendWithPromptCacheHead", () => {
+	const codex = getBundledModel("openai-codex", "gpt-6.3-astra");
+
+	it("waits only for a matching Codex sibling and leaves other agents and parents independent", async () => {
+		const fanout = new PromptCacheFanout();
+		const leader = reply(codex);
+		const send = (member: PromptCacheFanoutMember, response = reply(codex)) => {
+			const req = request(codex, "short");
+			req.options.cacheAffinitySessionId = codexFanoutRoute(member, codex, "short");
+			return sendWithPromptCacheHead(member, req, () => response.stream);
+		};
+		const first = fanout.join("review", "parent");
+		await send(first, leader);
+		const sibling = join(fanout, "review", "parent");
+		const waiting = send(sibling.member);
+		expect(await sibling.claimed).toBe("wait");
+		await send(fanout.join("other", "parent"));
+		await send(fanout.join("review", "other"));
+		leader.output();
+		await waiting;
+		leader.finish();
+	});
+
+	it("does not route uncached, unscoped, or custom-endpoint requests to a Codex sibling", () => {
+		const fanout = new PromptCacheFanout();
+		const member = fanout.join("review", "parent");
+		const custom = { ...codex, baseUrl: "https://example.org/backend-api" };
+		expect(codexFanoutRoute(member, codex, "none")).toBeUndefined();
+		expect(codexFanoutRoute(member, custom, "short")).toBeUndefined();
+		expect(codexFanoutRoute(member, gpt, "short")).toBeUndefined();
+		expect(codexFanoutRoute(fanout.join("review"), codex, "short")).toBeUndefined();
+		expect(codexFanoutRoute(undefined, codex, "short")).toBeUndefined();
+	});
+
 	it("sends the first request at once and holds a sibling's until the leader's first output", async () => {
 		const fanout = new PromptCacheFanout();
 		const leader = reply();

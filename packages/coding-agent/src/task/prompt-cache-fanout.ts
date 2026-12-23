@@ -1,10 +1,10 @@
 /**
  * One prompt-cache head write for subagents that start together.
  *
- * Subagents a session starts on one model, static system prompt and tools share
- * that head on endpoints that cache it across sessions ({@link sharesPromptCacheHead}:
- * OpenAI GPT-5.6+). No request can read an entry another is still writing, so
- * subagents starting together would each write it. The first of them to send
+ * Subagents with the same model, static system prompt and tools can reuse the
+ * head on OpenAI GPT-5.6+ or, on Codex, within one agent's cache route.
+ * No request can read an entry another is still writing, so subagents starting
+ * together would each write it. The first of them to send
  * leads: its request goes at once and writes the head. A sibling whose first
  * request comes before the leader's first output waits for that output, then
  * reads the head. When the leader fails before any output, the next sibling
@@ -27,8 +27,9 @@
  */
 import type { CacheRetention, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { sharesPromptCacheHead } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { systemPromptCacheAnchor } from "@oh-my-pi/pi-ai/utils";
+import { resolveCacheRetention, systemPromptCacheAnchor } from "@oh-my-pi/pi-ai/utils";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 
 /** How long after its leader sent a head counts as cached: inside OpenAI's 30-minute minimum lifetime. */
 const HEAD_FRESH_MS = 25 * 60_000;
@@ -46,6 +47,8 @@ export type PromptCacheHeadClaim =
 
 /** One subagent's place in a {@link PromptCacheFanout}. */
 export interface PromptCacheFanoutMember {
+	/** Opaque cache route, never a conversation, thread, credential or socket identity. */
+	readonly codexRoute?: string;
 	/** The subagent's first request claims its head; see {@link PromptCacheHeadClaim}. */
 	claim(key: string): Promise<PromptCacheHeadClaim>;
 	/** The subagent ended: a head it still leads counts as unwritten, so a waiting sibling leads. Idempotent. */
@@ -70,12 +73,15 @@ interface HeadWrite {
 /** Coordinates the head writes of the subagents one session starts; see the module doc. */
 export class PromptCacheFanout {
 	readonly #heads = new Map<string, HeadWrite>();
+	readonly #namespace = crypto.randomUUID();
 
 	/** Register a subagent; release it with {@link PromptCacheFanoutMember.leave} when it ends. */
-	join(): PromptCacheFanoutMember {
+	join(agentName?: string, parentId?: string): PromptCacheFanoutMember {
 		/** The settle of a head this member leads. */
 		let settle: ((written: boolean) => void) | undefined;
 		return {
+			// A new journal in the same host must not inherit the previous parent's route.
+			codexRoute: agentName && parentId ? Bun.randomUUIDv5(`${parentId}\0${agentName}`, this.#namespace) : undefined,
 			claim: async key => {
 				const claim = this.#claim(key);
 				if (claim.kind === "lead") settle = claim.settle;
@@ -121,7 +127,7 @@ export async function sendWithPromptCacheHead(
 	request: PromptCacheHeadRequest,
 	send: SendRequest,
 ): Promise<AssistantMessageEventStream> {
-	const key = headKey(request);
+	const key = headKey(member, request);
 	if (key === undefined) return send();
 	while (true) {
 		const claim = await member.claim(key);
@@ -131,9 +137,31 @@ export async function sendWithPromptCacheHead(
 	}
 }
 
+/** Prewarm and main turns must agree on the route; each child still owns its connection. */
+export function codexFanoutRoute(
+	member: PromptCacheFanoutMember | undefined,
+	model: Model,
+	retention: CacheRetention | undefined,
+): string | undefined {
+	if (!member?.codexRoute || model.api !== "openai-codex-responses" || model.provider !== "openai-codex") {
+		return undefined;
+	}
+	return isOfficialCodexApiUrl(model.baseUrl) && resolveCacheRetention(retention) !== "none"
+		? member.codexRoute
+		: undefined;
+}
+
 /** What shapes the cached head: model, head text, tools, and the controls OpenAI renders before the conversation. */
-function headKey({ model, context, options, cacheRetention }: PromptCacheHeadRequest): string | undefined {
-	if (!sharesPromptCacheHead(model, cacheRetention)) return undefined;
+function headKey(
+	member: PromptCacheFanoutMember,
+	{ model, context, options, cacheRetention }: PromptCacheHeadRequest,
+): string | undefined {
+	const route = codexFanoutRoute(member, model, cacheRetention);
+	if (route) {
+		if (route !== options.cacheAffinitySessionId) return undefined;
+	} else if (!sharesPromptCacheHead(model, cacheRetention)) {
+		return undefined;
+	}
 	const segments = context.systemPrompt ?? [];
 	const head = segments.slice(0, systemPromptCacheAnchor(segments) + 1);
 	if (head.length === 0) return undefined;
@@ -142,6 +170,7 @@ function headKey({ model, context, options, cacheRetention }: PromptCacheHeadReq
 			model.provider,
 			model.id,
 			model.baseUrl,
+			route,
 			head,
 			context.tools?.map(tool => [tool.name, tool.description, tool.parameters]),
 			options.reasoning,

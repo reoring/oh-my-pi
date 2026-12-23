@@ -1099,7 +1099,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
-		promptCacheMember = request.session.promptCacheFanout?.join();
+		promptCacheMember = request.session.promptCacheFanout?.join(policy.agent.name, owningSessionId(request.session));
 		baseOptions.promptCacheMember = promptCacheMember;
 		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
 		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- With `task.promptCacheFanout` enabled, same-agent Codex subagents in one parent can reuse a shared prompt prefix. They keep separate conversations and connections. The first reply can delay sibling starts.
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

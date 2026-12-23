@@ -345,7 +345,12 @@ import type { AgentDefinition } from "./task/types";
 import { refreshAgentDiscovery } from "./task";
 import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
 import { AgentOutputManager } from "./task/output-manager";
-import { PromptCacheFanout, type PromptCacheFanoutMember, sendWithPromptCacheHead } from "./task/prompt-cache-fanout";
+import {
+	codexFanoutRoute,
+	PromptCacheFanout,
+	type PromptCacheFanoutMember,
+	sendWithPromptCacheHead,
+} from "./task/prompt-cache-fanout";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
 import { spawnRootSessionId } from "./task/root-session";
@@ -5833,6 +5838,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					context,
 					streamOptions ?? {},
 				);
+				if (options.promptCacheMember?.codexRoute && merged.cursorRole === "main") {
+					merged.cacheAffinitySessionId ??= codexFanoutRoute(
+						options.promptCacheMember,
+						streamModel,
+						merged.cacheRetention ?? configuredCacheRetention(settings),
+					);
+				}
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const onPayload = merged.onPayload;
@@ -6986,6 +6998,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						await logger.time("prewarmOpenAICodexResponses", prewarmOpenAICodexResponses, codexModel, {
 							apiKey: codexPrewarmApiKey,
 							sessionId: providerSessionId,
+							cacheAffinitySessionId: codexFanoutRoute(
+								options.promptCacheMember,
+								codexModel,
+								configuredCacheRetention(settings),
+							),
 							preferWebsockets: session.preferWebsockets,
 							providerSessionState: session.providerSessionState,
 							captureResponseHeaders: extensionRunner.hasHandlers("after_provider_response"),
