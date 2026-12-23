@@ -1759,6 +1759,30 @@ describe("openai-codex streaming", () => {
 		expect(uncached?.headers.get("session-id")).toBe("main-session:side:1");
 	});
 
+	it("routes Codex siblings over SSE without sharing their request or conversation IDs", async () => {
+		const fetch = captureFetch();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		for (const sessionId of ["left", "right"]) {
+			await runCodex(model, createCodexTestContext(sessionId), {
+				fetch,
+				sessionId,
+				cacheAffinitySessionId: "family",
+				preferWebsockets: false,
+			});
+		}
+		expect(
+			fetch.requests.map(({ headers, body }) => [
+				headers.get("session-id"),
+				headers.get("x-client-request-id"),
+				body.prompt_cache_key,
+				requireRecord(body.client_metadata, "metadata").session_id,
+			]),
+		).toEqual([
+			["family", "left", "left", "left"],
+			["family", "right", "right", "right"],
+		]);
+	});
+
 	it("applies cache retention resolution to direct Codex request body construction", async () => {
 		const model = createCodexTestModel();
 		const context = createCodexTestContext();
@@ -2899,6 +2923,31 @@ describe("openai-codex streaming", () => {
 		expect(fetchMock.requests).toHaveLength(1);
 		expect(fetchMock.requests[0]?.headers.get("x-codex-turn-state")).toBeNull();
 		expect(fetchMock.requests[0]?.headers.get("x-models-etag")).toBeNull();
+	});
+
+	it("keeps independent response chains on sibling sockets prewarmed with one cache route", async () => {
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using a = wsSession("child-a", { cacheAffinitySessionId: "family" });
+		using b = wsSession("child-b", { cacheAffinitySessionId: "family" });
+		await prewarmOpenAICodexResponses(model, a);
+		await prewarmOpenAICodexResponses(model, b);
+		const left = createCodexTestContext("Alpha");
+		const right = createCodexTestContext("Beta");
+		const first = await runCodex(model, left, a);
+		const second = await runCodex(model, right, b);
+		await runCodex(model, nextTurn(right, second, "Recall"), b);
+		await runCodex(model, nextTurn(left, first, "Recall"), a);
+		expect(ws.sockets).toHaveLength(2);
+		expect(ws.headers(0)).toMatchObject({ "session-id": "family", "x-client-request-id": "child-a" });
+		expect(ws.headers(1)).toMatchObject({ "session-id": "family", "x-client-request-id": "child-b" });
+		expect(ws.headers(0)?.["thread-id"]).not.toBe(ws.headers(1)?.["thread-id"]);
+		expect(ws.requests.map(request => request.previous_response_id)).toEqual([
+			undefined,
+			undefined,
+			"resp_2",
+			"resp_1",
+		]);
 	});
 
 	it("reuses a prewarmed websocket connection across turns", async () => {
